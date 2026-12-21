@@ -1,0 +1,17 @@
+# 编译产物
+*.exe
+*.test
+*.out
+/claw
+/bin/
+/dist/
+
+# IDE / 系统
+.idea/
+.vscode/
+._*
+.DS_Store
+
+# 本地环境
+.env
+*.log
