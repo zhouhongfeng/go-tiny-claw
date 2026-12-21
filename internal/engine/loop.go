@@ -6,6 +6,7 @@ import (
 	"log"
 	"sync"
 
+	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/provider"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/tools"
@@ -17,37 +18,47 @@ type AgentEngine struct {
 	registry tools.Registry
 
 	// WorkDir (工作区): 借鉴 OpenClaw 的理念，Agent 必须有一个明确的物理边界
-	WorkDir string
+	// WorkDir string // WorkDir 现在应该跟随 Session 走
 
 	EnableThinking bool // 【新增】慢思考模式开关，开启后，Agent 会输出思考过程
+
+	// composer *ctxpkg.PromptComposer // 【新增】引擎持有 Composer 实例，跟随 WorkDir 一起注释
 }
 
-func NewAgentEngine(p provider.LLMProvider, r tools.Registry, workDir string, enableThinking bool) *AgentEngine {
+func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking bool) *AgentEngine {
 	return &AgentEngine{
-		provider:       p,
-		registry:       r,
-		WorkDir:        workDir,
+		provider: p,
+		registry: r,
+		// WorkDir:        workDir,
 		EnableThinking: enableThinking,
+		// composer:       ctxpkg.NewPromptComposer(workDir),
 	}
 }
 
 // Run 启动 Agent 的生命周期
-func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Reporter) error {
-	log.Printf("[Engine] 引擎启动，锁定工作区: %s\n", e.WorkDir)
+func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Reporter) error {
+	// log.Printf("[Engine] 引擎启动，锁定工作区: %s\n", e.WorkDir)
 	log.Printf("[Engine] 慢思考模式 (Thinking Phase): %v\n", e.EnableThinking)
+
+	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s\n", session.ID, session.WorkDir)
+
+	// 根据当前 Session 的工作区，动态组装最新的 System Prompt
+	composer := ctxpkg.NewPromptComposer(session.WorkDir)
+	// 【核心修改】动态组装 System Prompt，彻底替换掉以前硬编码的面条提示词！
+	systemMsg := composer.Build()
 
 	// 1. 初始化会话的 Context (上下文内存)
 	// 在真实的场景中，这里会由动态 Prompt 组装器加载 AGENTS.md。目前我们先硬编码。
-	contextHistory := []schema.Message{
-		{
-			Role:    schema.RoleSystem,
-			Content: "You are go-tiny-claw, an expert coding assistant. You have full access to tools in the workspace.",
-		},
-		{
-			Role:    schema.RoleUser,
-			Content: userPrompt,
-		},
-	}
+	// contextHistory := []schema.Message{
+	// 	{
+	// 		Role:    schema.RoleSystem,
+	// 		Content: systemMsg.Content,
+	// 	},
+	// 	{
+	// 		Role:    schema.RoleUser,
+	// 		Content: userPrompt,
+	// 	},
+	// }
 
 	turnCount := 0
 
@@ -59,11 +70,19 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 		// 获取当前挂载的所有工具定义
 		availableTools := e.registry.GetAvailableTools()
 
+		// 1. 【上下文组装】: System Prompt + 截取最近的 6 条消息作为 Working Memory
+		// 在实际业务中，由于工具返回结果可能很长，短期工作记忆往往设为 6-10 条足以维系连贯对话
+		workingMemory := session.GetWorkingMemory(6)
+
+		var contextHistory []schema.Message
+		contextHistory = append(contextHistory, systemMsg)
+		contextHistory = append(contextHistory, workingMemory...)
+
 		// ====================================================================
 		// Phase 1: 慢思考阶段 (Thinking) - 剥夺工具，强制规划
 		// ====================================================================
 		if e.EnableThinking {
-			if reporter != nil{
+			if reporter != nil {
 				reporter.OnThinking(ctx)
 			}
 			// log.Println("[Engine][Phase 1] 剥夺工具访问权，强制进入慢思考与规划阶段...")
@@ -75,6 +94,9 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 
 			if thinkResp.Content != "" {
 				// fmt.Printf("🧠 [内部思考 Trace]: %s\n", thinkResp.Content)
+				// 将思考过程持久化到 Session 中！
+				session.Append(*thinkResp)
+				// 把它追加到当前这一轮的临时上下文中，供 Action 阶段使用
 				contextHistory = append(contextHistory, *thinkResp)
 			}
 		}
@@ -88,6 +110,8 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 			return fmt.Errorf("Action 阶段生成失败: %w", err)
 		}
 
+		// 将大模型的行动响应持久化到 Session 中
+		session.Append(*actionResp)
 		contextHistory = append(contextHistory, *actionResp)
 
 		if actionResp.Content != "" && reporter != nil {
@@ -144,7 +168,7 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 				defer wg.Done() // 协程结束时计数器减一
 
 				// log.Printf("  -> [Go-%d] 🛠️ 触发并行执行: %s\n", idx, call.Name)
-				if reporter != nil{
+				if reporter != nil {
 					reporter.OnToolCall(ctx, call.Name, string(call.Arguments))
 				}
 
@@ -156,15 +180,15 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 				// } else {
 				// 	log.Printf("  -> [Go-%d] ✅ 工具执行成功 (返回 %d 字节)\n", idx, len(result.Output))
 				// }
-				if reporter != nil{
+				if reporter != nil {
 					// 为了防止大文件读取导致飞书消息过长被截断，我们仅汇报工具执行状态
-                    // 注意：传递给大模型的 observationMsgs 依然是完整数据，只是人类看到的 Reporter 是缩略版
-                    displayOutput := result.Output
-                    if len(displayOutput) > 200 {
-                        displayOutput = displayOutput[:200] + "... (已截断)"
-                    }
-                    // 【触发 Reporter】: 汇报工具物理执行的结果
-                    reporter.OnToolResult(ctx, call.Name, displayOutput, result.IsError)
+					// 注意：传递给大模型的 observationMsgs 依然是完整数据，只是人类看到的 Reporter 是缩略版
+					displayOutput := result.Output
+					if len(displayOutput) > 200 {
+						displayOutput = displayOutput[:200] + "... (已截断)"
+					}
+					// 【触发 Reporter】: 汇报工具物理执行的结果
+					reporter.OnToolResult(ctx, call.Name, displayOutput, result.IsError)
 				}
 
 				// 将执行结果封装为一条用户消息 (RoleUser)
@@ -184,12 +208,14 @@ func (e *AgentEngine) Run(ctx context.Context, userPrompt string, reporter Repor
 		// 4. Join 阻塞等待：主循环挂起，直到所有的并发协程全部执行完毕
 		wg.Wait()
 		log.Println("[Engine] 所有并发工具执行完毕，开始聚合观察结果 (Observation)...")
+		// 将所有的工具执行结果（Observation）持久化到 Session 中，开启下一轮的复盘与推理
+		session.Append(observationMsgs...)
 
 		// 5. 聚合装填：将并行的结果，按照原本的顺序，一次性追加到上下文时间线中
 		// 这等价于 contextHistory = append(contextHistory, observationMsgs...)
-		for _, obs := range observationMsgs {
-			contextHistory = append(contextHistory, obs)
-		}
+		// for _, obs := range observationMsgs {
+		// 	contextHistory = append(contextHistory, obs)
+		// }
 
 		// 循环回到开头，模型将带着新加入的 Observation 继续它的下一轮思考...
 	}

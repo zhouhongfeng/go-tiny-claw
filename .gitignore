@@ -15,3 +15,5 @@
 # 本地环境
 .env
 *.log
+
+workspace/
