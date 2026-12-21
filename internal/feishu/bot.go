@@ -20,6 +20,7 @@ type FeishuBot struct {
 	appID     string
 	appSecret string
 	engine    *engine.AgentEngine // 持有核心引擎引用
+	workDir string
 }
 
 func NewFeishuBot(eng *engine.AgentEngine) *FeishuBot {
@@ -60,7 +61,7 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 
 			// 【驾驭并发】：收到消息后，绝不能阻塞 HTTP 回调。
 			// 我们要为每个请求开启一个独立的 Goroutine 跑 Agent 任务！
-			go b.handleAgentRun(chatId, contentStr)
+			go b.handleAgentRun(chatId, contentStr, b.workDir)
 
 			return nil
 		}).
@@ -73,15 +74,16 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 }
 
 // handleAgentRun 是连接飞书与底层引擎的桥梁
-func (b *FeishuBot) handleAgentRun(chatId string, prompt string) {
+func (b *FeishuBot) handleAgentRun(chatId, prompt, workDir string) {
 	// 为当前聊天窗口实例化一个专属的 Reporter
 	reporter := &FeishuReporter{
 		client: b.client,
 		chatId: chatId,
 	}
 
+	
 	// 启动引擎！
-	err := b.engine.Run(context.Background(), prompt, reporter)
+	err := b.engine.Run(context.Background(), engine.NewSession(chatId, workDir), reporter)
 	if err != nil {
 		reporter.sendMsg(fmt.Sprintf("❌ Agent 运行崩溃: %v", err))
 	}

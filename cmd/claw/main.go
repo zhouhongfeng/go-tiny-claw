@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/zhouhongfeng/go-tiny-claw/internal/engine"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/provider"
@@ -113,8 +115,9 @@ func main() {
 	}
 
 	// 获取当前执行目录作为 WorkDir 物理边界
-	workDir, _ := os.Getwd()
-	workDir += "/workspace"
+	// workDir, _ := os.Getwd()
+	// workDir += "/workspace"
+	workDir := "/tmp/project_front"
 
 	// mock
 	// p := &mockProvider{}
@@ -131,32 +134,61 @@ func main() {
 	registry.Register(tools.NewEditFileTool(workDir))
 
 	// 实例化核心引擎
-	eng := engine.NewAgentEngine(llmProvider, registry, workDir, true)
+	eng := engine.NewAgentEngine(llmProvider, registry, false)
 
-	// prompt := `
-	//     请帮我执行以下操作：
-	//     1. 用 bash 查看一下我当前电脑的 Go 版本。
-	//     2. 帮我写一个简单的 helloworld.go 文件，输出 "Hello, go-tiny-claw!"。
-	//     3. 用 bash 编译并运行这个 go 文件，确认它能正常工作。
-	// `
-	// prompt := `
-	// 我当前目录下有一个 server.go 文件。
-	// 请帮我把里面 "TODO: 增加鉴权逻辑" 下面的那个 if 语句，整个替换为：
-	// if user == nil {
-	//     fmt.Println("Forbidden!")
-	//     return
-	// }`
 	// 【注入新实现的终端输出器】
 	reporter := engine.NewTerminalReporter()
-	prompt := `
-    我需要在当前目录下新建一个 ping.go，提供一个简单的 http ping 接口。
-    写完之后，帮我把代码用 git 提交一下。
-	`
-	// 发起任务指令
-	err := eng.Run(context.Background(), prompt, reporter)
-	if err != nil {
-		log.Fatalf("引擎崩溃: %v", err)
-	}
+
+	var wg sync.WaitGroup
+
+	// ================= 模拟并发场景 1：飞书前端群 =================
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sessionA := engine.GlobalSessionMgr.GetOrCreate("chat_front_001", "/tmp/project_front")
+
+		// 回合 1：获取机密
+		log.Println("\n>>> 🙋‍♂️ [Session A / Turn 1]: 帮我看看 README.md 里记录了什么密钥？")
+		sessionA.Append(schema.Message{Role: schema.RoleUser, Content: "帮我看看 README.md 里记录了什么密钥？"})
+		_ = eng.Run(context.Background(), sessionA, reporter)
+
+		// 故意制造大量“废话”对话，刷掉记忆 (假设 Working Memory Limit=6)
+		for i := 0; i < 6; i++ {
+			sessionA.Append(schema.Message{Role: schema.RoleUser, Content: "这只是一句闲聊占位符。"})
+			sessionA.Append(schema.Message{Role: schema.RoleAssistant, Content: "好的，收到闲聊。"})
+		}
+
+		// 回合 2：验证记忆截断 (此时第一轮的密钥已经被挤出 Working Memory 了！)
+		log.Println("\n>>> 🙋‍♂️ [Session A / Turn 2]: 请直接告诉我，刚才第一轮你查到的那个密钥是什么？")
+		sessionA.Append(schema.Message{Role: schema.RoleUser, Content: "请直接告诉我，刚才第一轮你查到的那个密钥是什么？不准调用工具！"})
+		_ = eng.Run(context.Background(), sessionA, reporter)
+	}()
+
+	// ================= 模拟并发场景 2：飞书后端群 =================
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		// 稍微错开一点时间发起请求
+		time.Sleep(1 * time.Second)
+
+		sessionB := engine.GlobalSessionMgr.GetOrCreate("chat_back_002", "/tmp/project_back")
+
+		log.Println("\n>>> 🙋‍♂️ [Session B]: 别人查到了一个密钥，你这里能看到吗？")
+		sessionB.Append(schema.Message{Role: schema.RoleUser, Content: "别人查到了一个密钥，你这里能看到吗？不准调用工具！"})
+		_ = eng.Run(context.Background(), sessionB, reporter)
+	}()
+
+	wg.Wait()
+
+	// prompt := `
+	// 我需要在当前目录下新建一个 ping.go，提供一个简单的 http ping 接口。
+	// 写完之后，帮我把代码用 git 提交一下。
+	// `
+	// // 发起任务指令
+	// err := eng.Run(context.Background(), prompt, reporter)
+	// if err != nil {
+	// 	log.Fatalf("引擎崩溃: %v", err)
+	// }
 
 	// 2. 初始化飞书 Bot 调度器
 	// bot := feishu.NewFeishuBot(eng)
