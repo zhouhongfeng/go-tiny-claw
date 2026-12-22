@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 
 	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
@@ -23,15 +24,23 @@ type AgentEngine struct {
 	EnableThinking bool // 【新增】慢思考模式开关，开启后，Agent 会输出思考过程
 
 	// composer *ctxpkg.PromptComposer // 【新增】引擎持有 Composer 实例，跟随 WorkDir 一起注释
+	compactor *ctxpkg.Compactor       // 【新增】压缩器实例
+	PlanMode  bool                    // 【新增】暴露给外部的计划模式开关
+	recovery  *ctxpkg.RecoveryManager // 【新增】自愈管理器
 }
 
-func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking bool) *AgentEngine {
+func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking bool, planMode bool) *AgentEngine {
 	return &AgentEngine{
 		provider: p,
 		registry: r,
 		// WorkDir:        workDir,
 		EnableThinking: enableThinking,
 		// composer:       ctxpkg.NewPromptComposer(workDir),
+		// 【初始化压缩器】：为了便于今天的极端测试，我们将水位线阈值设积极（例如 2000 字符），
+		// 并保护最近的 6 条消息（大约两轮 Turn 的交互）
+		compactor: ctxpkg.NewCompactor(2000, 6),
+		PlanMode:  planMode,
+		recovery:  ctxpkg.NewRecoveryManager(),
 	}
 }
 
@@ -39,11 +48,10 @@ func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking boo
 func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Reporter) error {
 	// log.Printf("[Engine] 引擎启动，锁定工作区: %s\n", e.WorkDir)
 	log.Printf("[Engine] 慢思考模式 (Thinking Phase): %v\n", e.EnableThinking)
-
 	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s\n", session.ID, session.WorkDir)
 
 	// 根据当前 Session 的工作区，动态组装最新的 System Prompt
-	composer := ctxpkg.NewPromptComposer(session.WorkDir)
+	composer := ctxpkg.NewPromptComposer(session.WorkDir, e.PlanMode)
 	// 【核心修改】动态组装 System Prompt，彻底替换掉以前硬编码的面条提示词！
 	systemMsg := composer.Build()
 
@@ -72,12 +80,19 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 
 		// 1. 【上下文组装】: System Prompt + 截取最近的 6 条消息作为 Working Memory
 		// 在实际业务中，由于工具返回结果可能很长，短期工作记忆往往设为 6-10 条足以维系连贯对话
-		workingMemory := session.GetWorkingMemory(6)
+		workingMemory := session.GetWorkingMemory(20)
 
 		var contextHistory []schema.Message
 		contextHistory = append(contextHistory, systemMsg)
 		contextHistory = append(contextHistory, workingMemory...)
 
+		// 2. 【核心注入点】: 在向 Provider 发起推理前，过一遍内存压缩器！
+		// 无论你带出了多少上下文，如果字符总数超标，早期日志将被掩码化，超大日志将被掐头去尾
+		compactedContext := e.compactor.Compact(contextHistory)
+		contextHistory = compactedContext
+
+		var currentTurnThinkingContent string
+		// 后续的 Provider.Generate 全面使用被保护过的新鲜上下文 (compactedContext)
 		// ====================================================================
 		// Phase 1: 慢思考阶段 (Thinking) - 剥夺工具，强制规划
 		// ====================================================================
@@ -93,6 +108,7 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 			}
 
 			if thinkResp.Content != "" {
+				currentTurnThinkingContent = thinkResp.Content
 				// fmt.Printf("🧠 [内部思考 Trace]: %s\n", thinkResp.Content)
 				// 将思考过程持久化到 Session 中！
 				session.Append(*thinkResp)
@@ -110,6 +126,15 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 			return fmt.Errorf("Action 阶段生成失败: %w", err)
 		}
 
+		// (上一讲修复 1214 的关键代码：合并为合法的单条 Assistant 消息)
+		finalAssistantMsg := schema.Message{
+			Role:      schema.RoleAssistant,
+			Content:   strings.TrimSpace(currentTurnThinkingContent + "\n" + actionResp.Content),
+			ToolCalls: actionResp.ToolCalls,
+		}
+
+		// 【驾驭精髓】：注意，写入 Session（硬盘/全量内存）的永远是全量的真实响应，不受 Compact 影响！
+		// Compact 只作用于本轮发给大模型的那个临时 Context。
 		// 将大模型的行动响应持久化到 Session 中
 		session.Append(*actionResp)
 		contextHistory = append(contextHistory, *actionResp)
