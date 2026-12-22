@@ -44,8 +44,27 @@ func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking boo
 	}
 }
 
-// Run 启动 Agent 的生命周期
 func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Reporter) error {
+	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s (PlanMode: %v)\n", session.ID, session.WorkDir, e.PlanMode)
+
+	composer := ctxpkg.NewPromptComposer(session.WorkDir, e.PlanMode)
+	systemMsg := composer.Build()
+
+	for {
+		availableTools := e.registry.GetAvailableTools()
+		workingMemory := session.GetWorkingMemory(20)
+
+		var contextHistory []schema.Message
+		contextHistory = append(contextHistory, systemMsg)
+		contextHistory = append(contextHistory, workingMemory...)
+		compactedContext := e.compactor.Compact(contextHistory)
+
+		var currentTurnThinkingContent string
+	}
+}
+
+// Run 启动 Agent 的生命周期
+func (e *AgentEngine) RunOld(ctx context.Context, session *Session, reporter Reporter) error {
 	// log.Printf("[Engine] 引擎启动，锁定工作区: %s\n", e.WorkDir)
 	log.Printf("[Engine] 慢思考模式 (Thinking Phase): %v\n", e.EnableThinking)
 	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s\n", session.ID, session.WorkDir)
@@ -91,7 +110,6 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 		compactedContext := e.compactor.Compact(contextHistory)
 		contextHistory = compactedContext
 
-		var currentTurnThinkingContent string
 		// 后续的 Provider.Generate 全面使用被保护过的新鲜上下文 (compactedContext)
 		// ====================================================================
 		// Phase 1: 慢思考阶段 (Thinking) - 剥夺工具，强制规划
@@ -108,7 +126,6 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 			}
 
 			if thinkResp.Content != "" {
-				currentTurnThinkingContent = thinkResp.Content
 				// fmt.Printf("🧠 [内部思考 Trace]: %s\n", thinkResp.Content)
 				// 将思考过程持久化到 Session 中！
 				session.Append(*thinkResp)
