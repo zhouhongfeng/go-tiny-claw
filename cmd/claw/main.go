@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"flag"
-	"fmt"
 	"log"
 	"os"
 
@@ -110,13 +108,13 @@ type mockRegistry struct{}
 // ==========================================
 func main() {
 	// 通过命令行参数接收用户的 prompt
-	promptPtr := flag.String("prompt", "", "要交给 Agent 执行的任务描述")
-	flag.Parse()
+	// promptPtr := flag.String("prompt", "", "要交给 Agent 执行的任务描述")
+	// flag.Parse()
 
-	if *promptPtr == "" {
-		fmt.Println("用法: go run cmd/claw/main.go -prompt \"你的任务指令\"")
-		os.Exit(1)
-	}
+	// if *promptPtr == "" {
+	// 	fmt.Println("用法: go run cmd/claw/main.go -prompt \"你的任务指令\"")
+	// 	os.Exit(1)
+	// }
 
 	// 确保已设置 ZHIPU_API_KEY
 	if os.Getenv("ZHIPU_API_KEY") == "" {
@@ -143,7 +141,7 @@ func main() {
 	registry.Register(tools.NewEditFileTool(workDir))
 
 	// 实例化核心引擎
-	eng := engine.NewAgentEngine(llmProvider, registry, false, true)
+	eng := engine.NewAgentEngine(llmProvider, registry, false, false)
 
 	// 【注入新实现的终端输出器】
 	reporter := engine.NewTerminalReporter()
@@ -189,16 +187,15 @@ func main() {
 
 	// wg.Wait()
 
-	// prompt := `
-	// 请帮我执行以下三个步骤：
-    // 1. 使用 bash 执行 echo "开始排查日志"
-    // 2. 使用 read_file 工具读取当前目录下的巨大文件 mock_log.txt
-    // 3. 使用 bash 执行 date 命令获取当前时间，并告诉我任务全部完成。
-	// `
-	sessionID := "task_web_server_01"
+	prompt := `
+    帮我读取当前目录下的 secret_key.txt。
+    注意：我们的文件系统现在非常不稳定，经常报 File Not Found。
+    如果报错了，请你【千万不要改变参数】，直接原样再次调用 read_file 尝试，必须直到成功或连续重试 5 次为止。
+    `
+	sessionID := "test_doom_loop_001"
 	sess := engine.GlobalSessionMgr.GetOrCreate(sessionID, workDir)
-	log.Printf("\n>>> 🚀 收到指令: %s\n", *promptPtr)
-	sess.Append(schema.Message{Role: schema.RoleUser, Content: *promptPtr})
+	log.Println("\n>>> 🚀 启动自愈测试任务...")
+	sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
 	// 发起任务指令
 	err := eng.Run(context.Background(), sess, reporter)
 	if err != nil {
