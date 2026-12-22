@@ -20,6 +20,14 @@ func NewCompactor(maxChars int, retainLastMsgs int) *Compactor {
 	}
 }
 
+// System Prompt（系统提示）：永远保留，神圣不可侵犯。
+// 远期历史：超出 Working Memory 保护区的早期对话。在这里，大模型的 ToolCall（调用了什么工具、传了什么参数）必须保留以维持逻辑链，
+// 但是工具执行的返回结果（往往几千字）将被彻底掩码替换（Masking），比如变成一句话：“…[为了节省内存，早期的工具输出已被系统清理。原始长度: 15000 字节]…”。
+
+// Working Memory（短期工作记忆）：最近的N轮对话。我们期望它是完整的。但如果其中单条工具输出实在太长（比如超过了 1000 字符），
+// 哪怕它处于保护区内，我们也必须触发截断法（Head-Tail Truncation），仅保留前 500 字和后 500 字。
+// 因为对于报错日志来说，开头说明了错因，结尾通常带有堆栈总结，中间的无尽循环完全可以抛弃。
+
 // Compact 接收准备发送给大模型的消息数组。
 // 如果总长度超标，对远期历史区进行全量掩码 (Masking)，对短期保护区进行超长局部截断 (Truncation)。
 func (c *Compactor) Compact(msgs []schema.Message) []schema.Message {
