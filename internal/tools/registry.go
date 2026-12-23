@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 
+	"github.com/zhouhongfeng/go-tiny-claw/internal/observability"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
 )
 
@@ -77,6 +78,14 @@ func (r *registryImpl) Use(mw MiddlewareFunc) {
 }
 
 func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult {
+	// 【埋点 5】：开启工具执行的 Span
+	ctx, span := observability.StartSpan(ctx, "Tool.Execute")
+	span.AddAttribute("tool_name", call.Name)
+	// 将 JSON 参数存入以备调试
+	span.AddAttribute("arguments", string(call.Arguments))
+
+	defer span.EndSpan() // 无论成功失败，确保结束
+
 	// 1. 路由查找：如果在注册表中找不到该工具，这是模型产生了幻觉，直接向模型抛出错误
 	tool, exists := r.tools[call.Name]
 	if !exists {
@@ -105,6 +114,7 @@ func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema
 	output, err := tool.Execute(ctx, call.Arguments)
 	// 3. 封装结果：将执行结果或底层物理错误封装后返回给 Main Loop
 	if err != nil {
+		span.AddAttribute("error", err.Error())
 		errMsg := fmt.Sprintf("Error executing %s: %v", call.Name, err)
 		return schema.ToolResult{
 			ToolCallID: call.ID,
@@ -112,6 +122,9 @@ func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema
 			IsError:    true,
 		}
 	}
+
+	// 我们甚至可以只截取输出的前 100 字符放入 Trace，防止 Trace 文件过度膨胀
+	span.AddAttribute("output_preview", truncate(output, 100))
 
 	return schema.ToolResult{
 		ToolCallID: call.ID,
@@ -123,3 +136,10 @@ func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema
 // MiddlewareFunc 定义了中间件的签名。
 // 它接收当前的 ToolCall，并返回一个是否允许执行的布尔值 (allowed)，以及拦截时的原因 (rejectReason)。
 type MiddlewareFunc func(ctx context.Context, call schema.ToolCall) (allowed bool, rejectReason string)
+
+func truncate(s string, max int) string {
+	if len(s) > max {
+		return s[:max] + "..."
+	}
+	return s
+}

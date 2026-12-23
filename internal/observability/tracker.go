@@ -5,9 +5,9 @@ import (
 	"log"
 	"time"
 
-	"github.com/zhouhongfeng/go-tiny-claw/internal/engine"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/provider"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
+	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
 )
 
 // PricingModel 定义了不同大模型的计费标准 (单位: 美元/1M Tokens)
@@ -23,11 +23,11 @@ var PricingModel = map[string]struct {
 type CostTracker struct {
 	nextProvider provider.LLMProvider
 	modelName    string
-	session      *engine.Session // 当前所属的会话 (用于累加总成本)
+	session      *ctxpkg.Session // 当前所属的会话 (用于累加总成本)
 }
 
 // NewCostTracker 构造函数：接收一个现有的 Provider，返回一个被监控的 Provider
-func NewCostTracker(next provider.LLMProvider, modelName string, session *engine.Session) *CostTracker {
+func NewCostTracker(next provider.LLMProvider, modelName string, session *ctxpkg.Session) *CostTracker {
 	return &CostTracker{
 		nextProvider: next,
 		modelName:    modelName,

@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 
+	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/engine"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/observability"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/provider"
@@ -144,8 +145,8 @@ func main() {
 	registry.Register(tools.NewBashTool(workDir))
 	registry.Register(tools.NewEditFileTool(workDir))
 
-	sessionID := "test_observability_001"
-	sess := engine.GlobalSessionMgr.GetOrCreate(sessionID, workDir)
+	sessionID := "test_trace_001"
+	sess := ctxpkg.GlobalSessionMgr.GetOrCreate(sessionID, workDir)
 	// 2. 核心拼装：用 Tracker 将真实的大脑包裹起来
 	trackedProvider := observability.NewCostTracker(llmProvider, modeName, sess)
 	// 实例化核心引擎
@@ -198,9 +199,12 @@ func main() {
 
 	//********* prompt **********//
 	prompt := `
-请用 bash 帮我用 date 命令查一下现在的时间。
+    为了加快执行速度，请你在一轮回复中，【同时并行】完成以下两件事：
+    1. 使用 bash 工具执行 'sleep 2 && echo "系统环境检查完毕"'
+    2. 使用 write_file 工具，在当前目录下创建一个 'trace_test.md'，内容写上 "测试并发的写入"。
+    请确保你是分别调用两个不同的工具，不要试图把它们合并成一个命令！
     `
-	log.Println("\n>>> 🚀 启动带仪表盘的可观测性测试...")
+	log.Println("\n>>> 🚀 启动带 Tracing 链路追踪的测试...")
 	sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
 	// 发起任务指令
 	err := eng.Run(context.Background(), sess, reporter)

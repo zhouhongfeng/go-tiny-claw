@@ -10,6 +10,7 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/engine"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
@@ -22,11 +23,11 @@ type FeishuBot struct {
 	appSecret string
 	engine    *engine.AgentEngine // 持有核心引擎引用
 	workDir   string
-	sess      *engine.Session // 新增session信息
+	sess      *ctxpkg.Session // 新增session信息
 	r         *FeishuReporter // 新增实现Reporter接口的FeishuReporter实例
 }
 
-func NewFeishuBot(eng *engine.AgentEngine, sess *engine.Session) *FeishuBot {
+func NewFeishuBot(eng *engine.AgentEngine, sess *ctxpkg.Session) *FeishuBot {
 	appID := os.Getenv("FEISHU_APP_ID")
 	appSecret := os.Getenv("FEISHU_APP_SECRET")
 

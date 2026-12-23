@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
+	"github.com/zhouhongfeng/go-tiny-claw/internal/observability"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/provider"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/tools"
@@ -46,13 +47,30 @@ func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking boo
 	}
 }
 
-func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Reporter) error {
+func (e *AgentEngine) Run(ctx context.Context, session *ctxpkg.Session, reporter Reporter) error {
 	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s (PlanMode: %v)，enable_thinking: %v\n", session.ID, session.WorkDir, e.PlanMode, e.EnableThinking)
+
+	// 【埋点 1】：开启 Root Span，记录整个任务的生命周期
+	ctx, rootSpan := observability.StartSpan(ctx, "Agent.Run")
+	rootSpan.AddAttribute("SessionID", session.ID)
+	rootSpan.AddAttribute("WorkDir", session.WorkDir)
+
+	// defer 保证在引擎退出时，无论成功失败，都能结束根 Span 并导出 Trace 报告
+	defer func() {
+		rootSpan.EndSpan()
+		_ = observability.ExportTraceToFile(rootSpan, session.WorkDir, session.ID)
+		log.Printf("📊 [Tracing] 本次任务的执行回放链路已保存至工作区的 .claw/traces 目录下\n")
+	}()
 
 	composer := ctxpkg.NewPromptComposer(session.WorkDir, e.PlanMode)
 	systemMsg := composer.Build()
-
+	turnCount := 0
 	for {
+		turnCount++
+		// 【埋点 2】：记录单次 Turn 循环
+		turnCtx, turnSpan := observability.StartSpan(ctx, fmt.Sprintf("Turn-%d", turnCount))
+		defer turnSpan.EndSpan() // 利用 defer，哪怕遇到了 break 或 error 也会计算耗时
+
 		availableTools := e.registry.GetAvailableTools()
 		workingMemory := session.GetWorkingMemory(20)
 
@@ -61,15 +79,21 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 		contextHistory = append(contextHistory, workingMemory...)
 		compactedContext := e.compactor.Compact(contextHistory)
 
+		// 记录发给模型的实际上下文大小，非常有助于排查幻觉
+		turnSpan.AddAttribute("context_message_count", len(compactedContext))
+
 		var currentTurnThinkingContent string
 
 		// ================= Phase 1: Thinking =================
 		if e.EnableThinking {
 			if reporter != nil {
-				reporter.OnThinking(ctx)
+				reporter.OnThinking(turnCtx)
 			}
 
-			thinkResp, err := e.provider.Generate(ctx, compactedContext, nil)
+			// 【埋点 3】：记录 Thinking 调用
+			thinkCtx, thinkSpan := observability.StartSpan(turnCtx, "LLM.Thinking")
+			thinkResp, err := e.provider.Generate(thinkCtx, compactedContext, nil)
+			thinkSpan.EndSpan()
 			if err != nil {
 				return fmt.Errorf("Thinking 阶段失败: %w", err)
 			}
@@ -80,7 +104,11 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 		}
 
 		// ================= Phase 2: Action =================
-		actionResp, err := e.provider.Generate(ctx, compactedContext, availableTools)
+		// 【埋点 4】：记录 Action 调用
+		actCtx, actSpan := observability.StartSpan(turnCtx, "LLM.Action")
+		actionResp, err := e.provider.Generate(actCtx, compactedContext, availableTools)
+		actSpan.EndSpan()
+		
 		if err != nil {
 			return fmt.Errorf("Action 阶段失败: %w", err)
 		}
@@ -119,9 +147,9 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 				if reporter != nil {
 					reporter.OnToolCall(ctx, call.Name, string(call.Arguments))
 				}
-
-				// 底层物理执行工具
-				result := e.registry.Execute(ctx, call)
+				// 此时，传给 Registry 的 ctx 是带有当前 Turn 的上下文。
+				// 并且由于是并发执行，多个工具的 Span 会平行地挂在 Turn 节点下！
+				result := e.registry.Execute(turnCtx, call)
 
 				// 【核心拦截与注入】
 				finalOutput := result.Output
@@ -144,7 +172,7 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 				// 将注入过 Recovery Hint 的最终结果写入上下文历史
 				observationMsgs[idx] = schema.Message{
 					Role:       schema.RoleUser,
-					Content:    finalOutput,
+					Content:    finalOutput, // 生产环境为了 json 不至于过大，可考虑此处不塞入全量 Output
 					ToolCallID: call.ID,
 				}
 
@@ -171,7 +199,7 @@ func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Report
 }
 
 // Run 启动 Agent 的生命周期
-func (e *AgentEngine) RunOld(ctx context.Context, session *Session, reporter Reporter) error {
+func (e *AgentEngine) RunOld(ctx context.Context, session *ctxpkg.Session, reporter Reporter) error {
 	// log.Printf("[Engine] 引擎启动，锁定工作区: %s\n", e.WorkDir)
 	log.Printf("[Engine] 慢思考模式 (Thinking Phase): %v\n", e.EnableThinking)
 	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s\n", session.ID, session.WorkDir)
