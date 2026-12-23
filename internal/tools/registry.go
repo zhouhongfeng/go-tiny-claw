@@ -24,6 +24,8 @@ type Registry interface {
 
 	// Execute 实际执行模型请求的工具，并返回结果
 	Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult
+
+	Use(mw MiddlewareFunc) // 【新增】全局 Middleware 挂载点
 }
 
 // BaseTool 是所有具体工具必须实现的通用接口(规范什么样的数据结构可以被称为一个工具)
@@ -42,12 +44,14 @@ type BaseTool interface {
 // registryImpl 是 Registry 接口的默认实现
 type registryImpl struct {
 	// 使用 map 以工具的 Name 作为 Key 进行快速 O(1) 路由查找
-	tools map[string]BaseTool
+	tools       map[string]BaseTool
+	middlewares []MiddlewareFunc // 【新增】保存挂载的中间件链
 }
 
 func NewRegistry() Registry {
 	return &registryImpl{
-		tools: make(map[string]BaseTool),
+		tools:       make(map[string]BaseTool),
+		middlewares: make([]MiddlewareFunc, 0),
 	}
 }
 
@@ -68,6 +72,10 @@ func (r *registryImpl) GetAvailableTools() []schema.ToolDefinition {
 	return defs
 }
 
+func (r *registryImpl) Use(mw MiddlewareFunc) {
+	r.middlewares = append(r.middlewares, mw)
+}
+
 func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema.ToolResult {
 	// 1. 路由查找：如果在注册表中找不到该工具，这是模型产生了幻觉，直接向模型抛出错误
 	tool, exists := r.tools[call.Name]
@@ -80,9 +88,21 @@ func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema
 		}
 	}
 
-	// 2. 执行工具逻辑：将原始的 JSON 字节流直接丢给具体工具
-	output, err := tool.Execute(ctx, call.Arguments)
+	// 2. 【核心防御】在执行底层逻辑前，依次运行所有的 Middleware
+	for _, mw := range r.middlewares {
+		allowed, reason := mw(ctx, call)
+		if !allowed {
+			log.Printf("[Registry] ⚠️ 工具 %s 被 Middleware 拦截: %s\n", call.Name, reason)
+			return schema.ToolResult{
+				ToolCallID: call.ID,
+				Output:     fmt.Sprintf("执行被系统拦截。原因: %s", reason),
+				IsError:    true, // 必须返回 Error，强制大模型阅读拒绝理由
+			}
+		}
+	}
 
+	// 3. 执行工具逻辑：将原始的 JSON 字节流直接丢给具体工具
+	output, err := tool.Execute(ctx, call.Arguments)
 	// 3. 封装结果：将执行结果或底层物理错误封装后返回给 Main Loop
 	if err != nil {
 		errMsg := fmt.Sprintf("Error executing %s: %v", call.Name, err)
@@ -99,3 +119,7 @@ func (r *registryImpl) Execute(ctx context.Context, call schema.ToolCall) schema
 		IsError:    false,
 	}
 }
+
+// MiddlewareFunc 定义了中间件的签名。
+// 它接收当前的 ToolCall，并返回一个是否允许执行的布尔值 (allowed)，以及拦截时的原因 (rejectReason)。
+type MiddlewareFunc func(ctx context.Context, call schema.ToolCall) (allowed bool, rejectReason string)

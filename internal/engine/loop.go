@@ -47,7 +47,7 @@ func NewAgentEngine(p provider.LLMProvider, r tools.Registry, enableThinking boo
 }
 
 func (e *AgentEngine) Run(ctx context.Context, session *Session, reporter Reporter) error {
-	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s (PlanMode: %v)\n", session.ID, session.WorkDir, e.PlanMode)
+	log.Printf("[Engine] 唤醒会话 [%s]，锁定工作区: %s (PlanMode: %v)，enable_thinking: %v\n", session.ID, session.WorkDir, e.PlanMode, e.EnableThinking)
 
 	composer := ctxpkg.NewPromptComposer(session.WorkDir, e.PlanMode)
 	systemMsg := composer.Build()

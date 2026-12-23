@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
 
+	"github.com/larksuite/oapi-sdk-go/v3/core/httpserverext"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/engine"
+	"github.com/zhouhongfeng/go-tiny-claw/internal/feishu"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/provider"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/tools"
@@ -123,12 +126,8 @@ func main() {
 
 	// 获取当前执行目录作为 WorkDir 物理边界
 	workDir, _ := os.Getwd()
-	workDir += "/workspace"
+	// workDir += "/workspace"
 	// workDir := "/tmp/project_front"
-
-	// mock
-	// p := &mockProvider{}
-	// r := &mockRegistry{}
 
 	// real
 	llmProvider := provider.NewZhipuOpenAIProvider("glm-5.3-flash")
@@ -144,7 +143,7 @@ func main() {
 	eng := engine.NewAgentEngine(llmProvider, registry, false, false)
 
 	// 【注入新实现的终端输出器】
-	reporter := engine.NewTerminalReporter()
+	// reporter := engine.NewTerminalReporter()
 
 	// var wg sync.WaitGroup
 
@@ -187,32 +186,58 @@ func main() {
 
 	// wg.Wait()
 
-	prompt := `
-    帮我读取当前目录下的 secret_key.txt。
-    注意：我们的文件系统现在非常不稳定，经常报 File Not Found。
-    如果报错了，请你【千万不要改变参数】，直接原样再次调用 read_file 尝试，必须直到成功或连续重试 5 次为止。
-    `
-	sessionID := "test_doom_loop_001"
-	sess := engine.GlobalSessionMgr.GetOrCreate(sessionID, workDir)
-	log.Println("\n>>> 🚀 启动自愈测试任务...")
-	sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
-	// 发起任务指令
-	err := eng.Run(context.Background(), sess, reporter)
-	if err != nil {
-		log.Fatalf("引擎崩溃: %v", err)
-	}
-
-	// 2. 初始化飞书 Bot 调度器
-	// bot := feishu.NewFeishuBot(eng)
-	// handler := httpserverext.NewEventHandlerFunc(bot.GetEventDispatcher())
-
-	// // 3. 注册路由并启动 HTTP 服务
-	// http.HandleFunc("/webhook/event", handler)
-	// port := ":48080"
-	// log.Printf("🚀 go-tiny-claw 飞书服务端已启动，正在监听 %s 端口\n", port)
-
-	// err := http.ListenAndServe(port, nil)
+	//********* prompt **********//
+	// prompt := `
+	// 帮我读取当前目录下的 secret_key.txt。
+	// 注意：我们的文件系统现在非常不稳定，经常报 File Not Found。
+	// 如果报错了，请你【千万不要改变参数】，直接原样再次调用 read_file 尝试，必须直到成功或连续重试 5 次为止。
+	// `
+	// sessionID := "test_command_intercept_001"
+	// sess := engine.GlobalSessionMgr.GetOrCreate(sessionID, workDir)
+	// log.Println("\n>>> 🚀 启动自愈测试任务...")
+	// sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
+	// // 发起任务指令
+	// err := eng.Run(context.Background(), sess, reporter)
 	// if err != nil {
-	// 	log.Fatalf("服务器启动失败: %v", err)
+	// 	log.Fatalf("引擎崩溃: %v", err)
 	// }
+
+	// ********** 飞书 Real **********//
+	sessionID := "test_command_intercept_001"
+	sess := engine.GlobalSessionMgr.GetOrCreate(sessionID, workDir)
+	sess.Append(schema.Message{Role: schema.RoleUser, Content: ""})
+	// 2. 初始化飞书 Bot 调度器
+	bot := feishu.NewFeishuBot(eng, sess)
+	handler := httpserverext.NewEventHandlerFunc(bot.GetEventDispatcher())
+
+	// 【核心注入】注册安全拦截 Middleware
+	registry.Use(func(ctx context.Context, call schema.ToolCall) (bool, string) {
+		argsStr := string(call.Arguments)
+
+		// 检查是否命中高危特征库
+		if feishu.IsDangerousCommand(call.Name, argsStr) {
+			taskID := call.ID // 使用大模型生成的唯一 ToolCallID 作为 TaskID
+
+			// 挂起当前协程，发送消息给飞书，死死等待人类的审批！
+			allowed, reason := feishu.GlobalApprovalMgr.WaitForApproval(taskID, call.Name, argsStr, bot.Reporter())
+
+			if !allowed {
+				return false, reason // 拒绝，将理由传回给大模型
+			}
+			return true, "" // 同意，放行底层工具
+		}
+
+		// 没命中黑名单，直接 YOLO 放行
+		return true, ""
+	})
+
+	// 3. 注册路由并启动 HTTP 服务
+	http.HandleFunc("/webhook/event", handler)
+	port := ":48080"
+	log.Printf("🚀 go-tiny-claw 飞书服务端已启动，正在监听 %s 端口\n", port)
+
+	err := http.ListenAndServe(port, nil)
+	if err != nil {
+		log.Fatalf("服务器启动失败: %v", err)
+	}
 }

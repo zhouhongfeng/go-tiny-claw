@@ -115,8 +115,10 @@ func (p *OpenAIProvider) Generate(ctx context.Context, messages []schema.Message
 		params.Tools = openaiTools
 	}
 
+	paramStr, _ := json.Marshal(params)
 	resp, err := p.client.Chat.Completions.New(ctx, params)
 	if err != nil {
+		fmt.Printf("OpenAI/Zhipu API 请求失败: %v, param: %s", err, string(paramStr))
 		return nil, fmt.Errorf("OpenAI/Zhipu API 请求失败: %w", err)
 	}
 	if len(resp.Choices) == 0 {

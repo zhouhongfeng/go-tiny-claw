@@ -12,6 +12,7 @@ import (
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/engine"
+	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
 )
 
 // FeishuBot 封装了飞书机器人的配置与核心业务流
@@ -20,10 +21,12 @@ type FeishuBot struct {
 	appID     string
 	appSecret string
 	engine    *engine.AgentEngine // 持有核心引擎引用
-	workDir string
+	workDir   string
+	sess      *engine.Session // 新增session信息
+	r         *FeishuReporter // 新增实现Reporter接口的FeishuReporter实例
 }
 
-func NewFeishuBot(eng *engine.AgentEngine) *FeishuBot {
+func NewFeishuBot(eng *engine.AgentEngine, sess *engine.Session) *FeishuBot {
 	appID := os.Getenv("FEISHU_APP_ID")
 	appSecret := os.Getenv("FEISHU_APP_SECRET")
 
@@ -39,6 +42,7 @@ func NewFeishuBot(eng *engine.AgentEngine) *FeishuBot {
 		appID:     appID,
 		appSecret: appSecret,
 		engine:    eng,
+		sess:      sess,
 	}
 }
 
@@ -59,6 +63,24 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 			chatId := *event.Event.Message.ChatId
 			log.Printf("[Feishu] 收到会话 %s 消息: %s\n", chatId, contentStr)
 
+			// 【新增】：拦截人工审批的特殊口令
+			if strings.HasPrefix(contentStr, "approve ") {
+				taskID := strings.TrimPrefix(contentStr, "approve ")
+				taskID = strings.TrimSpace(taskID)
+				// 唤醒挂起的引擎协程！
+				GlobalApprovalMgr.ResolveApproval(taskID, true, "人类管理员已批准操作")
+				log.Printf("[Feishu] 会话 %s: ✅ 已为您批准任务 %s", chatId, taskID)
+				return nil
+			}
+			if strings.HasPrefix(contentStr, "reject ") {
+				taskID := strings.TrimPrefix(contentStr, "reject ")
+				taskID = strings.TrimSpace(taskID)
+				// 唤醒挂起的引擎协程，并反馈拒绝理由！
+				GlobalApprovalMgr.ResolveApproval(taskID, false, "人类管理员认为该操作存在极高风险，已无情拒绝")
+				log.Printf("[Feishu] 会话 %s: 🚫 已拒绝任务 %s", chatId, taskID)
+				return nil
+			}
+
 			// 【驾驭并发】：收到消息后，绝不能阻塞 HTTP 回调。
 			// 我们要为每个请求开启一个独立的 Goroutine 跑 Agent 任务！
 			go b.handleAgentRun(chatId, contentStr, b.workDir)
@@ -73,6 +95,11 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 	return handler
 }
 
+// 新增一个方法，返回FeishuBot绑定的Reporter
+func (b *FeishuBot) Reporter() *FeishuReporter {
+	return b.r
+}
+
 // handleAgentRun 是连接飞书与底层引擎的桥梁
 func (b *FeishuBot) handleAgentRun(chatId, prompt, workDir string) {
 	// 为当前聊天窗口实例化一个专属的 Reporter
@@ -81,9 +108,11 @@ func (b *FeishuBot) handleAgentRun(chatId, prompt, workDir string) {
 		chatId: chatId,
 	}
 
-	
+	b.r = reporter
+	b.sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
+
 	// 启动引擎！
-	err := b.engine.Run(context.Background(), engine.NewSession(chatId, workDir), reporter)
+	err := b.engine.Run(context.Background(), b.sess, reporter)
 	if err != nil {
 		reporter.sendMsg(fmt.Sprintf("❌ Agent 运行崩溃: %v", err))
 	}
