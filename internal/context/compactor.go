@@ -56,6 +56,12 @@ func (c *Compactor) Compact(msgs []schema.Message) []schema.Message {
 			continue
 		}
 
+		// 2. user input 也不能动
+		if msg.Role == schema.RoleUser && msg.ToolCallID == "" {
+			compacted = append(compacted, msg)
+			continue
+		}
+
 		// 我们必须拷贝一份新消息，因为在并发环境中直接修改原引用可能导致底层数据结构被污染
 		newMsg := msg
 

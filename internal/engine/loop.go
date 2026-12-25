@@ -108,7 +108,7 @@ func (e *AgentEngine) Run(ctx context.Context, session *ctxpkg.Session, reporter
 		actCtx, actSpan := observability.StartSpan(turnCtx, "LLM.Action")
 		actionResp, err := e.provider.Generate(actCtx, compactedContext, availableTools)
 		actSpan.EndSpan()
-		
+
 		if err != nil {
 			return fmt.Errorf("Action 阶段失败: %w", err)
 		}

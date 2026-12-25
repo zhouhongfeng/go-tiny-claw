@@ -16,4 +16,4 @@
 .env
 *.log
 
-workspace/
+/workspace*

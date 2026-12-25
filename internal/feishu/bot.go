@@ -10,24 +10,44 @@ import (
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
-	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	ctxpkg "github.com/zhouhongfeng/go-tiny-claw/internal/context"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/engine"
 	"github.com/zhouhongfeng/go-tiny-claw/internal/schema"
 )
+
+// reporterKey 定义 Context 中存放 Reporter 的专属键
+type reporterKey struct{}
+
+// ContextWithReporter 将专属的 Reporter 封入上下文
+func ContextWithReporter(ctx context.Context, r engine.Reporter) context.Context {
+	return context.WithValue(ctx, reporterKey{}, r)
+}
+
+// ReporterFromContext 供底层的 Middleware 提取专属的 Reporter 发送审批卡片
+func ReporterFromContext(ctx context.Context) engine.Reporter {
+	if r, ok := ctx.Value(reporterKey{}).(engine.Reporter); ok {
+		return r
+	}
+	return nil
+}
+
+// AgentEngineFactory 允许每次收到消息时，根据 Session 动态创建引擎
+type AgentEngineFactory func(session *ctxpkg.Session) *engine.AgentEngine
 
 // FeishuBot 封装了飞书机器人的配置与核心业务流
 type FeishuBot struct {
 	client    *lark.Client
 	appID     string
 	appSecret string
-	engine    *engine.AgentEngine // 持有核心引擎引用
-	workDir   string
-	sess      *ctxpkg.Session // 新增session信息
-	r         *FeishuReporter // 新增实现Reporter接口的FeishuReporter实例
+	// engine    *engine.AgentEngine // 持有核心引擎引用，注释避免全局只有一个
+	factory AgentEngineFactory // 替换掉原来的单一 engine 引用
+	workDir string
+	// sess      *ctxpkg.Session // 新增session信息
+	// r         *FeishuReporter // 新增实现Reporter接口的FeishuReporter实例
 }
 
-func NewFeishuBot(eng *engine.AgentEngine, sess *ctxpkg.Session) *FeishuBot {
+func NewFeishuBotWithFactory(factory AgentEngineFactory, workDir string) *FeishuBot {
 	appID := os.Getenv("FEISHU_APP_ID")
 	appSecret := os.Getenv("FEISHU_APP_SECRET")
 
@@ -35,17 +55,36 @@ func NewFeishuBot(eng *engine.AgentEngine, sess *ctxpkg.Session) *FeishuBot {
 		log.Fatal("请设置 FEISHU_APP_ID 和 FEISHU_APP_SECRET")
 	}
 
-	// 实例化飞书官方客户端
 	client := lark.NewClient(appID, appSecret)
 
 	return &FeishuBot{
 		client:    client,
 		appID:     appID,
 		appSecret: appSecret,
-		engine:    eng,
-		sess:      sess,
+		workDir:   workDir, // 接收外部传入的路径
+		factory:   factory,
 	}
 }
+
+// func NewFeishuBot(eng *engine.AgentEngine, sess *ctxpkg.Session) *FeishuBot {
+// 	appID := os.Getenv("FEISHU_APP_ID")
+// 	appSecret := os.Getenv("FEISHU_APP_SECRET")
+
+// 	if appID == "" || appSecret == "" {
+// 		log.Fatal("请设置 FEISHU_APP_ID 和 FEISHU_APP_SECRET")
+// 	}
+
+// 	// 实例化飞书官方客户端
+// 	client := lark.NewClient(appID, appSecret)
+
+// 	return &FeishuBot{
+// 		client:    client,
+// 		appID:     appID,
+// 		appSecret: appSecret,
+// 		engine:    eng,
+// 		sess:      sess,
+// 	}
+// }
 
 // GetEventDispatcher 用于注册到 HTTP 服务器，处理来自飞书的 POST 事件
 func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
@@ -84,7 +123,7 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 
 			// 【驾驭并发】：收到消息后，绝不能阻塞 HTTP 回调。
 			// 我们要为每个请求开启一个独立的 Goroutine 跑 Agent 任务！
-			go b.handleAgentRun(chatId, contentStr, b.workDir)
+			go b.handleAgentRun(chatId, contentStr)
 
 			return nil
 		}).
@@ -97,27 +136,49 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 }
 
 // 新增一个方法，返回FeishuBot绑定的Reporter
-func (b *FeishuBot) Reporter() *FeishuReporter {
-	return b.r
-}
+// func (b *FeishuBot) Reporter() *FeishuReporter {
+// 	return b.r
+// }
 
-// handleAgentRun 是连接飞书与底层引擎的桥梁
-func (b *FeishuBot) handleAgentRun(chatId, prompt, workDir string) {
-	// 为当前聊天窗口实例化一个专属的 Reporter
+func (b *FeishuBot) handleAgentRun(chatId string, prompt string) {
+	// 为当前并发请求实例化一个专属的 Reporter
 	reporter := &FeishuReporter{
 		client: b.client,
 		chatId: chatId,
 	}
 
-	b.r = reporter
-	b.sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
+	// 1. 获取物理隔离的 Session
+	sess := ctxpkg.GlobalSessionMgr.GetOrCreate(chatId, b.workDir)
+	sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
 
-	// 启动引擎！
-	err := b.engine.Run(context.Background(), b.sess, reporter)
-	if err != nil {
+	// 2. 通过工厂模式，为当前会话生成一个挂好了专属 CostTracker 的新引擎
+	eng := b.factory(sess)
+
+	// 3. 【驾驭核心】：将专属的 reporter 塞入 Context 并传给引擎！
+	runCtx := ContextWithReporter(context.Background(), reporter)
+
+	if err := eng.Run(runCtx, sess, reporter); err != nil {
 		reporter.sendMsg(fmt.Sprintf("❌ Agent 运行崩溃: %v", err))
 	}
 }
+
+// handleAgentRun 是连接飞书与底层引擎的桥梁
+// func (b *FeishuBot) handleAgentRun(chatId, prompt, workDir string) {
+// 	// 为当前聊天窗口实例化一个专属的 Reporter
+// 	reporter := &FeishuReporter{
+// 		client: b.client,
+// 		chatId: chatId,
+// 	}
+
+// 	b.r = reporter
+// 	b.sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
+
+// 	// 启动引擎！
+// 	err := b.engine.Run(context.Background(), b.sess, reporter)
+// 	if err != nil {
+// 		reporter.sendMsg(fmt.Sprintf("❌ Agent 运行崩溃: %v", err))
+// 	}
+// }
 
 // ==========================================
 // FeishuReporter: 将引擎的输出格式化后发给飞书

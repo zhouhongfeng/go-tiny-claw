@@ -55,6 +55,18 @@ func (s *Session) Append(msgs ...schema.Message) {
 	// s.SaveToDisk()
 }
 
+// Append 线程安全地向 Session 中追加消息
+func (s *Session) GetInputUserMsg() schema.Message{
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, msg := range s.history{
+		if msg.Role == schema.RoleUser && msg.Content != "" && msg.ToolCallID == ""{
+			return msg
+		}
+	}
+	return schema.Message{}
+}
+
 // GetWorkingMemory 是驾驭工程的核心！
 // 它不返回全量历史，而是从后往前截取最近的 N 条消息，形成 Agent 的“短期工作记忆”。
 func (s *Session) GetWorkingMemory(limit int) []schema.Message {

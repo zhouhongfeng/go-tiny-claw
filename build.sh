@@ -1,1 +1,1 @@
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/llm cmd/claw/main.go
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/llm cmd/agentops/main.go
